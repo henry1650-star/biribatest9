@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Biriba Card Game</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body>
+  <div id="root">
+    <div class="min-h-screen bg-gradient-to-br from-green-800 to-green-600 flex items-center justify-center">
+      <div class="text-white text-2xl">Loading...</div>
+    </div>
+  </div>
+
+  <script type="module">
+    import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js';
+    import {
+      getDatabase,
+      ref,
+      set,
+      get,
+      onValue,
+      runTransaction,
+      push
+    } from 'https://www.gstatic.com/firebasejs/10.7.1/firebase-database.js';
+
+    // Firebase config (yours)
+    const firebaseConfig = {
+      apiKey: "AIzaSyBSpMtjkrhm0m-XHF_gitmQ8_R7Ao4yUS0",
+      authDomain: "biriba-claude.firebaseapp.com",
+      databaseURL: "https://biriba-claude-default-rtdb.firebaseio.com",
+      projectId: "biriba-claude",
+      storageBucket: "biriba-claude.firebasestorage.app",
+      messagingSenderId: "499017543053",
+      appId: "1:499017543053:web:63e87ba6d75fc4b5e2e1c4"
+    };
+
+    const app = initializeApp(firebaseConfig);
+    const database = getDatabase(app);
+
+    // (Keeping for later gameplay)
+    const SUITS = ['♠', '♥', '♦', '♣'];
+    const RANKS = ['A', '2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K'];
+
+    const getCardValue = (rank) => {
+      if (rank === 'JOKER') return 30;
+      if (rank === '2') return 20;
+      if (rank === 'A') return 15;
+      if (['8', '9', '10', 'J', 'Q', 'K'].includes(rank)) return 10;
+      return 5;
+    };
+
+    const createDeck = () => {
+      const deck = [];
+      for (let i = 0; i < 2; i++) {
+        SUITS.forEach(suit => {
+          RANKS.forEach(rank => {
+            deck.push({ suit, rank, id: `${suit}-${rank}-${i}` });
+          });
+        });
+        deck.push({ suit: 'JOKER', rank: 'JOKER', id: `JOKER-${i}a` });
+        deck.push({ suit: 'JOKER', rank: 'JOKER', id: `JOKER-${i}b` });
+      }
+      return deck;
+    };
+
+    const shuffle = (arr) => {
+      const array = [...arr];
+      for (let i = array.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [array[i], array[j]] = [array[j], array[i]];
+      }
+      return array;
+    };
+
+    class Game {
+      constructor() {
+        this.gameId = '';
+        this.playerId = Math.random().toString(36).substr(2, 9);
+        this.playerName = '';
+        this.state = null;
+        this.selected = [];
+        this.msg = '';
+        this.copied = false;
+      }
+
+      async init() {
+        try {
+          console.log('Initializing game...');
+          const params = new URLSearchParams(window.location.search);
+          const gid = params.get('game');
+
+          if (gid) {
+            this.gameId = gid;
+            console.log('Joining game:', gid);
+            const snap = await get(ref(database, `games/${gid}`));
+            if (!snap.val()) {
+              console.log('Game not found, creating...');
+              await this.createGame(gid);
+            }
+          } else {
+            const newId = Math.random().toString(36).substr(2, 9);
+            this.gameId = newId;
+            console.log('Creating new game:', newId);
+            window.history.pushState({}, '', `?game=${newId}`);
+            await this.createGame(newId);
+          }
+
+          console.log('Setting up listener for game:', this.gameId);
+          onValue(
+            ref(database, `games/${this.gameId}`),
+            (s) => {
+              // Normalize snapshot so pruned empty objects/arrays don't break UI
+              const raw = s.val() || {};
+              this.state = {
+                state: 'lobby',
+                deck: [],
+                discardPile: [],
+                trumpSuit: null,
+                scores: { A: 0, B: 0 },
+                roundScores: { A: 0, B: 0 },
+                currentPlayerIndex: 0,
+                createdAt: Date.now(),
+                players: raw.players ?? {},
+                teams: raw.teams ?? { A: [], B: [] },
+                hands: raw.hands ?? {},
+                biribakis: raw.biribakis ?? { A: [], B: [] },
+                melds: raw.melds ?? { A: [], B: [] },
+                hasBiribaki: raw.hasBiribaki ?? {},
+                hasPickedBiribaki: raw.hasPickedBiribaki ?? { A: false, B: false },
+                gameLog: raw.gameLog ?? [],
+                ...raw
+              };
+              console.log('Firebase data received:', this.state);
+              this.render();
+            },
+            (error) => {
+              console.error('Firebase listener error:', error);
+              this.showError('Connection error. Please refresh the page.');
+            }
+          );
+        } catch (error) {
+          console.error('Init error:', error);
+          this.showError('Failed to initialize game. Please refresh the page.');
+        }
+      }
+
+      showError(message) {
+        document.getElementById('root').innerHTML = `
+          <div class="min-h-screen bg-gradient-to-br from-green-800 to-green-600 flex items-center justify-center p-4">
+            <div class="bg-white rounded-lg shadow-2xl p-6 max-w-md">
+              <h2 class="text-xl font-bold text-red-600 mb-4">Error</h2>
+              <p class="text-gray-700">${message}</p>
+              <button onclick="location.reload()" class="mt-4 px-6 py-2 bg-blue-600 text-white rounded hover:bg-blue-700">
+                Reload Page
+              </button>
+            </div>
+          </div>
+        `;
+      }
+
+      async createGame(id) {
+        try {
+          console.log('Creating game with id:', id);
+          await set(ref(database, `games/${id}`), {
+            players: {},              // may be pruned; listener normalizes
+            teams: { A: [], B: [] },
+            state: 'lobby',
+            deck: [],
+            hands: {},
+            biribakis: { A: [], B: [] },
+            discardPile: [],
+            trumpSuit: null,
+            melds: { A: [], B: [] },
+            scores: { A: 0, B: 0 },
+            roundScores: { A: 0, B: 0 },
+            currentPlayerIndex: 0,
+            hasBiribaki: {},
+            hasPickedBiribaki: { A: false, B: false },
+            gameLog: [],              // we'll push entries under /gameLog
+            createdAt: Date.now()
+          });
+          console.log('Game created successfully');
+        } catch (error) {
+          console.error('Error creating game:', error);
+          throw error;
+        }
+      }
+
+      // Join logic: explicit writes + transaction (no multi-location update)
+      async join(name, team) {
+        if (!name.trim()) {
+          this.msg = 'Enter name';
+          this.render();
+          return;
+        }
+
+        const teams = this.state?.teams ?? { A: [], B: [] };
+
+        let t = team;
+        if (teams.A.length >= 2 && team === 'A') t = 'B';
+        if (teams.B.length >= 2 && team === 'B') t = 'A';
+
+        if ((teams[t] ?? []).length >= 2) {
+          this.msg = 'Teams full';
+          this.render();
+          return;
+        }
+
+        try {
+          // 1) set player record
+          await set(
+            ref(database, `games/${this.gameId}/players/${this.playerId}`),
+            { id: this.playerId, name }
+          );
+
+          // 2) transactionally append to team list (ensures array exists)
+          await runTransaction(
+            ref(database, `games/${this.gameId}/teams/${t}`),
+            (current) => {
+              const list = Array.isArray(current) ? current : [];
+              if (list.includes(this.playerId)) return list;
+              if (list.length >= 2) return list; // capacity guard
+              return [...list, this.playerId];
+            }
+          );
+
+          // 3) append a log entry safely with push()
+          await push(
+            ref(database, `games/${this.gameId}/gameLog`),
+            { msg: `${name} joined ${t}`, time: Date.now() }
+          );
+
+          this.playerName = name;
+          this.msg = '';
+        } catch (err) {
+          console.error('Join failed:', err);
+          this.msg = 'Join failed. Please try again.';
+          this.render();
+        }
+      }
+
+      share() {
+        const url = `${window.location.origin}${window.location.pathname}?game=${this.gameId}`;
+        if (navigator.clipboard?.writeText) {
+          navigator.clipboard.writeText(url).then(() => {
+            this.copied = true;
+            setTimeout(() => { this.copied = false; this.render(); }, 2000);
+            this.render();
+          }).catch(() => {
+            prompt('Copy this link:', url);
+          });
+        } else {
+          prompt('Copy this link:', url);
+        }
+      }
+
+      get myTeam() {
+        const teams = this.state?.teams ?? { A: [], B: [] };
+        return teams.A?.includes(this.playerId) ? 'A'
+             : teams.B?.includes(this.playerId) ? 'B'
+             : null;
+      }
+
+      get isMyTurn() {
+        const players = this.state?.players ?? {};
+        const pids = Object.keys(players);
+        const idx = this.state?.currentPlayerIndex ?? 0;
+        return pids[idx] === this.playerId;
+      }
+
+      render() {
+        console.log('Rendering with state:', this.state);
+
+        if (!this.state) {
+          document.getElementById('root').innerHTML = `
+            <div class="min-h-screen bg-gradient-to-br from-green-800 to-green-600 flex items-center justify-center">
+              <div class="text-white text-2xl">Loading...</div>
+            </div>
+          `;
+          return;
+        }
+
+        const teams = this.state.teams ?? { A: [], B: [] };
+        const players = this.state.players ?? {};
+        const myTeam = this.myTeam;
+
+        // ---- prebuild inner chunks (no nested backticks) ----
+        const teamAList = (teams.A || []).map(function (pid) {
+          const p = players[pid];
+          return '<div>' + (p ? p.name : 'Player') + '</div>';
+        }).join('');
+
+        const teamBList = (teams.B || []).map(function (pid) {
+          const p = players[pid];
+          return '<div>' + (p ? p.name : 'Player') + '</div>';
+        }).join('');
+
+        const teamsPanel =
+          '<div class="space-y-4">' +
+            '<div class="grid grid-cols-2 gap-4">' +
+              '<div class="p-4 bg-blue-100 rounded">' +
+                '<h3 class="font-bold text-blue-800 mb-2">Team A</h3>' +
+                teamAList +
+              '</div>' +
+              '<div class="p-4 bg-red-100 rounded">' +
+                '<h3 class="font-bold text-red-800 mb-2">Team B</h3>' +
+                teamBList +
+              '</div>' +
+            '</div>' +
+            '<div class="text-center text-gray-600 text-sm">' +
+              'Waiting for ' + (4 - (teams.A.length + teams.B.length)) + ' more players...' +
+            '</div>' +
+          '</div>';
+
+        const joinPanel =
+          '<div class="space-y-4">' +
+            '<input type="text" id="pname" placeholder="Enter your name" class="w-full px-4 py-2 border rounded" />' +
+            '<div class="grid grid-cols-2 gap-4">' +
+              '<button onclick="game.join(document.getElementById(\'pname\').value, \'A\')" ' +
+                (teams.A.length >= 2 ? 'disabled' : '') +
+                ' class="px-6 py-3 bg-blue-600 text-white rounded disabled:bg-gray-400 hover:bg-blue-700">' +
+                'Team A (' + teams.A.length + '/2)' +
+              '</button>' +
+              '<button onclick="game.join(document.getElementById(\'pname\').value, \'B\')" ' +
+                (teams.B.length >= 2 ? 'disabled' : '') +
+                ' class="px-6 py-3 bg-red-600 text-white rounded disabled:bg-gray-400 hover:bg-red-700">' +
+                'Team B (' + teams.B.length + '/2)' +
+              '</button>' +
+            '</div>' +
+          '</div>';
+        // -----------------------------------------------------
+
+        const bodyContent =
+          '<div class="min-h-screen bg-gradient-to-br from-green-800 to-green-600 p-4">' +
+            '<div class="max-w-2xl mx-auto bg-white rounded-lg shadow-2xl p-6">' +
+              '<div class="flex items-center justify-between mb-6">' +
+                '<h1 class="text-3xl font-bold text-green-800">Biriba</h1>' +
+                '<button onclick="game.share()" class="px-4 py-2 bg-blue-600 text-white rounded hover:bg-blue-700">' +
+                  (this.copied ? '✓ Copied!' : '📋 Copy Link') +
+                '</button>' +
+              '</div>' +
+              (myTeam ? teamsPanel : joinPanel) +
+              (this.msg ? ('<div class="mt-4 p-3 bg-yellow-100 rounded text-sm">' + this.msg + '</div>') : '') +
+            '</div>' +
+          '</div>';
+
+        document.getElementById('root').innerHTML = bodyContent;
+      }
+    }
+
+    const game = new Game();
+    window.game = game;
+    game.init();
+  </script>
+</body>
+</html>
